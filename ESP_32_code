@@ -1,0 +1,148 @@
+/*
+ * Project: Smart Irrigation System
+ * Developer: B.M. Rafin Rahman
+ * * Logic Hierarchy:
+ * 1. Timer Mode (V8 ON): Only waters via Blynk Schedule (V9). Sensor/Manual locked.
+ * 2. Auto Mode (V8 OFF, V7 ON): Waters via Soil Sensor (V5). Manual locked.
+ * 3. Manual Mode (V8 OFF, V7 OFF): Waters only via Manual Switch (V6).
+ */
+
+#define BLYNK_TEMPLATE_ID "TMPL6XJaxV9ky"
+#define BLYNK_TEMPLATE_NAME "Smart Irrigation System"
+#define BLYNK_AUTH_TOKEN "ontpirZTNyK7PQDNXAc0Ne9iqXv7McJ4"
+
+#define BLYNK_PRINT Serial
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h> 
+
+// --- Pin Assignments ---
+#define SOIL_MOISTURE_PIN 34   
+#define PUMP_PIN 2             
+#define THRESHOLD_MOISTURE 60  
+
+// --- Virtual Pin Assignments ---
+#define V_MOISTURE      V5  // Display
+#define V_PUMP_SWITCH   V6  // Manual Button
+#define V_MODE_AUTO     V7  // Auto/Manual Switch
+#define V_TIMER_ENABLE  V8  // Timer Mode Enable Switch
+#define V_TIMER_TRIGGER V9  // Automation Signal (1=Start, 0=Stop)
+
+char auth[] = "ontpirZTNyK7PQDNXAc0Ne9iqXv7McJ4";  
+char ssid[] = "ECE";                               
+char pass[] = "MUSTAIN015";
+
+BlynkTimer timer;
+
+bool isPumpOn = false;  
+bool isAutoMode = true;      
+bool isTimerEnabled = false; 
+bool timerState = false;     
+
+// Function to get clean sensor data
+int readSoilMoisture() {
+  int totalMoisture = 0;
+  for (int i = 0; i < 10; i++) {
+    totalMoisture += analogRead(SOIL_MOISTURE_PIN);
+    delay(10); 
+  }
+  return totalMoisture / 10;  
+}
+
+void processSystemLogic() {
+  int soilMoisture = readSoilMoisture();
+  // Map 4095 (dry) to 0% and 0 (wet) to 100%
+  int soilMoisturePercentage = map(soilMoisture, 4095, 0, 0, 100); 
+  
+  // Send moisture level to Blynk app
+  Blynk.virtualWrite(V_MOISTURE, soilMoisturePercentage);
+
+  // --- MODE 1: TIMER MODE (STRICT PRIORITY) ---
+  if (isTimerEnabled) {
+    if (isPumpOn != timerState) {
+      isPumpOn = timerState;
+      digitalWrite(PUMP_PIN, isPumpOn ? HIGH : LOW);
+      Blynk.virtualWrite(V_PUMP_SWITCH, isPumpOn ? 1 : 0);
+      Serial.println(isPumpOn ? "TIMER MODE: Schedule Started" : "TIMER MODE: Schedule Finished");
+    }
+    return; // Exit here - ignore Auto and Manual logic entirely
+  }
+
+  // --- MODE 2: SENSOR AUTO MODE ---
+  if (isAutoMode) {
+    if (soilMoisturePercentage < THRESHOLD_MOISTURE) {
+      if (!isPumpOn) {
+        isPumpOn = true;
+        digitalWrite(PUMP_PIN, HIGH);
+        Blynk.virtualWrite(V_PUMP_SWITCH, 1);
+        Blynk.logEvent("moisture_alert", "Soil dry! Sensor started watering.");
+        Serial.println("SENSOR AUTO: Pump ON");
+      }
+    } else {
+      if (isPumpOn) {
+        isPumpOn = false;
+        digitalWrite(PUMP_PIN, LOW);
+        Blynk.virtualWrite(V_PUMP_SWITCH, 0);
+        Serial.println("SENSOR AUTO: Pump OFF");
+      }
+    }
+  }
+}
+
+// --- MODE 3: MANUAL CONTROL ---
+BLYNK_WRITE(V_PUMP_SWITCH) {
+  // Only allow manual toggle if both Timer and Auto modes are OFF
+  if (!isTimerEnabled && !isAutoMode) {
+    isPumpOn = param.asInt();
+    digitalWrite(PUMP_PIN, isPumpOn ? HIGH : LOW);
+    Serial.println(isPumpOn ? "MANUAL: Pump ON" : "MANUAL: Pump OFF");
+  } else {
+    // If system is in Auto or Timer mode, force the switch back to match hardware state
+    Blynk.virtualWrite(V_PUMP_SWITCH, isPumpOn ? 1 : 0);
+    Serial.println("Action Denied: System is in Automatic/Timer Mode.");
+  }
+}
+
+// Sync Auto/Manual Toggle (V7)
+BLYNK_WRITE(V_MODE_AUTO) {
+  isAutoMode = param.asInt();
+  Serial.print("Auto Mode Set To: ");
+  Serial.println(isAutoMode ? "ON" : "OFF");
+}
+
+// Sync Timer Enable Toggle (V8)
+BLYNK_WRITE(V_TIMER_ENABLE) {
+  isTimerEnabled = param.asInt();
+  Serial.print("Timer Mode Set To: ");
+  Serial.println(isTimerEnabled ? "ENABLED" : "DISABLED");
+  
+  // Safety: If turning Timer Mode OFF, turn the pump off to reset state
+  if (!isTimerEnabled) {
+    isPumpOn = false;
+    digitalWrite(PUMP_PIN, LOW);
+    Blynk.virtualWrite(V_PUMP_SWITCH, 0);
+  }
+}
+
+// Receive Signal from Blynk Automation Schedule (V9)
+BLYNK_WRITE(V_TIMER_TRIGGER) {
+  timerState = param.asInt(); // 1 from Schedule Start, 0 from Schedule End
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PUMP_PIN, OUTPUT);
+  digitalWrite(PUMP_PIN, LOW);
+
+  Blynk.begin(auth, ssid, pass);
+
+  // Run logic every 3 seconds
+  timer.setInterval(3000L, processSystemLogic);
+
+  // Sync all states from Blynk Cloud on startup
+  Blynk.syncAll();
+}
+
+void loop() {
+  Blynk.run();
+  timer.run();
+}
